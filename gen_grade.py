@@ -15,21 +15,24 @@ Uso:
     python gen_grade.py aula.mdx -o grade.py -f  # sobrescreve se existir
     python gen_grade.py aula.mdx --tarefas-only  # imprime apenas o bloco TAREFAS
     python gen_grade.py aula.mdx --default-points 10 --no-compile-check
-    python scripts/gen_grade.py lab-docs/LAB03.mdx -o autograde/grade.py
+    python scripts/shared/gen_grade.py lab-docs/LAB03.mdx -o autograde/grade.py
 
     # modo verificacao (CI): compara um grade.py existente com o MDX
     python gen_grade.py aula.mdx --check autograde/grade.py
     python gen_grade.py aula.mdx --check autograde/grade.py --strict
-    python scripts/gen_grade.py lab-docs/LAB03.mdx --check autograde/grade.py
+    python scripts/shared/gen_grade.py lab-docs/LAB03.mdx --check autograde/grade.py
 
     # modo correcao em lote: org + lab (+ grupos) definem tudo
     #   MDX:      labs/LAB03.mdx            (--labs-dir)
     #   rubrica:  autograde/lab03-grade.py  (--autograde-dir; gerada do MDX se nao existir)
     #   repos:    lab03-grupo-*             (--grupos a b  -> lab03-grupo-a, lab03-grupo-b)
-    python scripts/gen_grade.py --corrigir MINHA-ORG --lab 3
-    python scripts/gen_grade.py --corrigir MINHA-ORG --lab 3 --grupos a b --publicar nenhum
-    python scripts/gen_grade.py --corrigir MINHA-ORG --lab 3 --publicar commit
-    python scripts/gen_grade.py --lab 3 --check          # confere autograde/lab03-grade.py
+    python scripts/shared/gen_grade.py --corrigir MINHA-ORG --lab 3
+    python scripts/shared/gen_grade.py --corrigir MINHA-ORG --lab 3 --grupos a b --publicar nenhum
+    python scripts/shared/gen_grade.py --corrigir MINHA-ORG --lab 3 --publicar commit
+    python scripts/shared/gen_grade.py --lab 3 --check          # confere autograde/lab03-grade.py
+    python scripts/shared/gen_grade.py --corrigir MINHA-ORG --lab 3 --tarefa T1   # so a T1 (nao publica)
+    python scripts/shared/gen_grade.py --lab 3 --repo-url https://github.com/ORG/LAB05---GRUPO-E  # fora do padrao
+    TAREFA=T1 REPO_DIR=../lab03-grupo-a python autograde/lab03-grade.py         # so a T1, um grupo
     # autenticacao: GITHUB_TOKEN / GH_TOKEN, ou `gh auth token` se o gh CLI estiver logado
 
 Observacoes:
@@ -51,6 +54,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -240,7 +244,7 @@ def render_tarefas(tasks, compile_check):
     linhas = ["TAREFAS = ["]
     for t in tasks:
         arquivos = arquivos_da_tarefa(t["files"])
-        nota_pts = "" if t["pontos_definido"] else "  ·  pontos nao definidos no MDX (usando default)"
+        nota_pts = "" if t["pontos_definido"] else "  ·  pontos não definidos no MDX (usando default)"
         linhas.append(f'  # {t["token"]} — arquivos: {t["files"]}{nota_pts}')
         linhas.append(
             f'  {{"token": {py_str(t["token"])}, "nome": {py_str(t["nome"])}, '
@@ -249,11 +253,11 @@ def render_tarefas(tasks, compile_check):
         linhas.append(f"      {MARCA_TODO}")
         if arquivos:
             # um `contem` por arquivo do `files`; r"\S" so exige que o arquivo exista e nao esteja vazio
-            linhas.append('      # ajuste o "padrao" (regex) de cada arquivo; r"\\S" = existe e nao esta vazio')
+            linhas.append('      # ajuste o "padrão" (regex) de cada arquivo; r"\\S" = existe e não está vazio')
             for arq in arquivos:
                 linhas.append(
                     f'      {{"tipo": "contem", "arquivo": {py_str(arq)}, '
-                    f'"padrao": r"\\S", "desc": {py_str(arq + " existe e nao esta vazio")}}},'
+                    f'"padrao": r"\\S", "desc": {py_str(arq + " existe e não está vazio")}}},'
                 )
         else:
             linhas.append(
@@ -275,12 +279,21 @@ Complete os `checks` de cada tarefa (as descricoes e pontos ja vieram do MDX).
 Variaveis de ambiente:
     REPO_DIR  -> caminho do repo do grupo ja clonado (default ".")
     STUDENT   -> identificacao (ex.: "ORG/lab00-grupo-a"); so o final aparece.
+    TAREFA    -> corrige so estas tarefas (ex.: "T1" ou "T1,T3"); TASK e sinonimo.
+                 Tambem vale por argumento: python grade.py T1 T3  (ou task=T1)
 """
-import os, re, subprocess, tempfile, shutil, pathlib
+import os, re, subprocess, tempfile, shutil, pathlib, sys, time
+
+MOTOR_VERSAO = 5  # >= 2: progresso no stderr; >= 5: TAREFA=T1 corrige so uma tarefa
 
 REPO = os.environ.get("REPO_DIR", ".")
 STUDENT = os.environ.get("STUDENT", "grupo")
 GROUP = STUDENT.rsplit("/", 1)[-1]
+# URL do repo, para os links de commit no boletim (o gen_grade.py passa REPO_URL;
+# no GitHub Actions cai em GITHUB_SERVER_URL/GITHUB_REPOSITORY)
+REPO_URL = (os.environ.get("REPO_URL") or (
+    os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/") + "/" + os.environ["GITHUB_REPOSITORY"]
+    if os.environ.get("GITHUB_REPOSITORY") else "")).rstrip("/")
 
 # =====================================================================
 # Rubrica gerada automaticamente. Ajuste os `checks` conforme necessario.
@@ -328,10 +341,19 @@ def commit_da_tarefa(token):
 
 
 def ler(arquivo, base):
+    """Texto do arquivo. Se `arquivo` for uma PASTA, junta o texto de todos os arquivos
+    dentro dela (recursivo), entao o padrao "existe e nao esta vazio" = pasta com algum arquivo nao vazio.
+    Devolve None se nao existir ou nao puder ser lido (no Windows, abrir uma pasta
+    como arquivo da PermissionError em vez de IsADirectoryError)."""
     p = pathlib.Path(base) / arquivo
     try:
+        if p.is_dir():
+            partes = [f.read_text(encoding="utf-8", errors="replace")
+                      for f in sorted(p.rglob("*"))
+                      if f.is_file() and ".git" not in f.relative_to(p).parts]
+            return "\\n".join(partes)
         return p.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
+    except OSError:
         return None
 
 
@@ -348,43 +370,114 @@ def roda_check(chk, base):
     return False
 
 
+def log(msg=""):
+    """Progresso no stderr (o stdout fica so com o boletim)."""
+    print(msg, file=sys.stderr, flush=True)
+
+
+def cel(texto):
+    """Texto seguro para uma celula de tabela markdown."""
+    return str(texto).replace("|", "/").replace("`", "'").replace("\\n", " ")
+
+
+def commit_md(sha):
+    curto = f"`{sha[:7]}`"
+    return f"[{curto}]({REPO_URL}/commit/{sha})" if REPO_URL else curto
+
+
+def item_md(chk, ok):
+    """`[x]` `src/main.cpp` existe e nao esta vazio"""
+    desc = cel(chk.get("desc", chk["tipo"]))
+    arq = chk.get("arquivo")
+    if arq and arq in desc:
+        desc = desc.replace(arq, f"`{arq}`", 1)
+    return ("`[x]`" if ok else "`[ ]`") + " " + desc
+
+
+def tarefas_pedidas():
+    """Tokens pedidos via argumentos (T1 T3, task=T1) e/ou TAREFA/TASK ("T1,T3"). Vazio = todas."""
+    bruto = " ".join(sys.argv[1:] + [os.environ.get("TAREFA", ""), os.environ.get("TASK", "")])
+    pedidos = []
+    for p in re.split(r"[\\s,;]+", bruto):
+        p = re.sub(r"^(?:--)?(?:task|tarefa)s?=", "", p, flags=re.I).strip().upper()
+        if p and p not in pedidos:
+            pedidos.append(p)
+    return pedidos
+
+
+def selecionar(pedidos):
+    """Filtra TAREFAS pelos tokens pedidos (mantem a ordem da rubrica). Sai com 2 se algum nao existir."""
+    if not pedidos:
+        return TAREFAS
+    existentes = {t["token"].upper() for t in TAREFAS}
+    faltando = [p for p in pedidos if p not in existentes]
+    if faltando:
+        log(f"ERRO: tarefa(s) inexistente(s): {', '.join(faltando)}. "
+            f"Disponiveis: {', '.join(t['token'] for t in TAREFAS)}")
+        sys.exit(2)
+    sel = [t for t in TAREFAS if t["token"].upper() in pedidos]
+    log(f"corrigindo so: {', '.join(t['token'] for t in sel)}")
+    return sel
+
+
 def main():
+    pedidos = tarefas_pedidas()
+    tarefas = selecionar(pedidos)
     linhas, total, total_max = [], 0.0, 0
-    for tar in TAREFAS:
+    for tar in tarefas:
         total_max += tar["pontos"]
+        log(f"{tar['token']} — {tar['nome']}")
         sha, subj = commit_da_tarefa(tar["token"])
         if not sha:
-            linhas.append(f"| {tar['token']} — {tar['nome']} | :x: sem commit | 0 / {tar['pontos']} |")
+            log(f"    sem commit iniciando com '{tar['token']}' -> 0 / {tar['pontos']}")
+            linhas.append(f"| **{tar['token']} — {cel(tar['nome'])}** | :x: sem commit | — | 0 / {tar['pontos']} |")
             continue
+        log(f"    commit {sha[:7]} \\"{subj[:60]}\\"")
         if not tar["checks"]:
-            linhas.append(f"| {tar['token']} — {tar['nome']} | :warning: sem checks definidos | 0 / {tar['pontos']} |")
+            log(f"    sem checks definidos -> 0 / {tar['pontos']}")
+            linhas.append(f"| **{tar['token']} — {cel(tar['nome'])}** | :warning: sem checks definidos {commit_md(sha)} | — | 0 / {tar['pontos']} |")
             continue
         tmp = tempfile.mkdtemp(prefix="wt-")
         add = git(["worktree", "add", "--detach", tmp, sha])
         if add.returncode != 0:
+            log(f"    erro no checkout: {add.stderr.strip()[:120]} -> 0 / {tar['pontos']}")
             shutil.rmtree(tmp, ignore_errors=True)
-            linhas.append(f"| {tar['token']} — {tar['nome']} | :x: erro no checkout | 0 / {tar['pontos']} |")
+            linhas.append(f"| **{tar['token']} — {cel(tar['nome'])}** | :x: erro no checkout {commit_md(sha)} | — | 0 / {tar['pontos']} |")
             continue
         try:
             n = len(tar["checks"]); passou = 0; detalhes = []
             for chk in tar["checks"]:
-                ok = roda_check(chk, tmp)
+                if chk["tipo"] == "compila":
+                    log("    ... compilando (pio run)")
+                t0 = time.monotonic()
+                try:
+                    ok = roda_check(chk, tmp)
+                except Exception as e:  # um check com problema nao derruba a correcao inteira
+                    ok = False
+                    log(f"    erro no check: {type(e).__name__}: {e}")
+                dt = time.monotonic() - t0
                 passou += 1 if ok else 0
-                detalhes.append(("[x] " if ok else "[ ] ") + chk["desc"])
+                detalhes.append(item_md(chk, ok))
+                log(f"    {'[x]' if ok else '[ ]'} {chk['desc']}" + (f"  ({dt:.0f}s)" if dt >= 1 else ""))
             pts = round(tar["pontos"] * passou / n, 2)
             total += pts
             estado = "OK" if passou == n else ("PARCIAL" if passou else "FALHOU")
-            linhas.append(f"| {tar['token']} — {tar['nome']} | **{estado}** `{sha[:7]}` \\"{subj[:32].replace('|', '/')}\\" | {pts} / {tar['pontos']} |")
-            linhas.append(f"| | {' · '.join(detalhes)} | |")
+            log(f"    -> {estado}  {pts} / {tar['pontos']}")
+            linhas.append(f"| **{tar['token']} — {cel(tar['nome'])}** | **{estado}** {commit_md(sha)} \\"{cel(subj[:32])}\\" "
+                          f"| {'<br />'.join(detalhes)} | {pts} / {tar['pontos']} |")
         finally:
             git(["worktree", "remove", "--force", tmp])
             shutil.rmtree(tmp, ignore_errors=True)
 
     nota = round(10 * total / total_max, 2) if total_max else 0
     md = "\\n".join(
-        [f"# Boletim — {GROUP}", "",
-         f"**Nota: {nota} / 10**  ({total} de {total_max} pontos)", "",
-         "| Tarefa | Situacao | Pontos |", "|---|---|---|"] + linhas) + "\\n"
+        [f"# Boletim — {GROUP}", ""]
+        + ([f"Repositorio: [{GROUP}]({REPO_URL}) · [commits]({REPO_URL}/commits)", ""] if REPO_URL else [])
+        + ([f"> Correcao parcial: somente {', '.join(t['token'] for t in tarefas)} "
+            "(nota calculada sobre estas tarefas).", ""] if pedidos else [])
+        + [f"**Nota: {nota} / 10**  ({total} de {total_max} pontos)", "",
+           "| Tarefa | Situação | Itens de verificação | Pontos |",
+           "| :--- | :--- | :--- | :--- |"] + linhas) + "\\n"
 
     print(md)
     pathlib.Path("GRADE.md").write_text(md, encoding="utf-8")
@@ -423,6 +516,33 @@ def load_tarefas_from_py(path):
                 except Exception as e:  # noqa: BLE001
                     raise ValueError(f"nao consegui ler TAREFAS de {path}: {e}")
     raise ValueError(f"TAREFAS nao encontrado em {path}")
+
+
+MOTOR_ATUAL = 5  # mantenha igual ao MOTOR_VERSAO do ENGINE_HEADER
+
+
+def motor_antigo(path):
+    m = re.search(r"^MOTOR_VERSAO\s*=\s*(\d+)", Path(path).read_text(encoding="utf-8"), re.M)
+    return m is None or int(m.group(1)) < MOTOR_ATUAL
+
+
+def atualizar_motor(path):
+    """Reescreve o grade.py com o motor atual, preservando o bloco TAREFAS (com seus checks).
+    Guarda o original em <arquivo>.bak."""
+    import ast
+    path = Path(path)
+    src = path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(path))
+    node = next((n for n in tree.body
+                 if isinstance(n, (ast.Assign, ast.AnnAssign))
+                 and any(isinstance(t, ast.Name) and t.id == "TAREFAS"
+                         for t in (n.targets if isinstance(n, ast.Assign) else [n.target]))), None)
+    if node is None:
+        raise ValueError(f"TAREFAS nao encontrado em {path}")
+    linhas = src.splitlines(keepends=True)
+    bloco = "".join(linhas[node.lineno - 1:node.end_lineno]).rstrip("\n")
+    path.with_name(path.name + ".bak").write_text(src, encoding="utf-8")
+    path.write_text(ENGINE_HEADER + bloco + ENGINE_BODY, encoding="utf-8")
 
 
 def check_divergences(mdx_tasks, py_tarefas):
@@ -636,6 +756,32 @@ def nomes_dos_grupos(lab, grupos):
     return [g.lower() if g.lower().startswith(lab) else f"{lab}-grupo-{g.lower()}" for g in grupos]
 
 
+def ler_repo_ref(ref, dono_padrao=None):
+    """URL ou referencia de um repo -> (dono, nome). Aceita:
+    https://github.com/DONO/NOME(.git), github.com/DONO/NOME, git@github.com:DONO/NOME.git,
+    DONO/NOME e, com --corrigir DONO, so NOME. Caminhos extras (/tree/main, /issues) sao ignorados."""
+    s = ref.strip()
+    m = re.match(r"^[\w.-]+@[^:]+:(.+)$", s)
+    if m:
+        s = m.group(1)
+    elif re.match(r"^https?://", s, re.I):
+        s = urllib.parse.urlparse(s).path
+    partes = [p for p in s.strip("/").split("/") if p]
+    if len(partes) >= 3 and "." in partes[0]:      # github.com/DONO/NOME sem esquema
+        partes = partes[1:]
+    if len(partes) >= 2:
+        dono, nome = partes[0], partes[1]
+    elif len(partes) == 1 and dono_padrao:
+        dono, nome = dono_padrao, partes[0]
+    else:
+        raise ValueError(f"repo invalido: {ref!r} (use a URL, DONO/NOME, ou NOME junto com --corrigir DONO)")
+    if nome.lower().endswith(".git"):
+        nome = nome[:-4]
+    if not re.fullmatch(r"[\w.-]+", dono) or not re.fullmatch(r"[\w.-]+", nome):
+        raise ValueError(f"repo invalido: {ref!r}")
+    return dono, nome
+
+
 def listar_repos(gh, dono):
     """Lista os repos de uma organizacao (ou, se nao for org, de um usuario)."""
     try:
@@ -727,18 +873,49 @@ def clonar(dono, nome, destino, env):
 _ENV_BLOQUEADO = re.compile(r"TOKEN|SECRET|PASSWORD|^GIT_CONFIG_|^ACTIONS_|^GITHUB_(OUTPUT|STEP_SUMMARY|ENV|PATH)$", re.I)
 
 
-def rodar_grade(grade_py, repo_dir, student, saida, timeout):
+def rodar_grade(grade_py, repo_dir, student, saida, timeout, mostrar=True, repo_url="", tarefas=None):
+    """Roda o grade.py de um grupo. O stderr (progresso por tarefa/check) e repassado
+    ao terminal linha a linha, enquanto roda; o stdout (boletim) vai para stdout.txt.
+    `tarefas` (lista de tokens) limita a correcao a essas tarefas (TAREFA=T1,T3)."""
     saida.mkdir(parents=True, exist_ok=True)
     for f in ("GRADE.md", "nota.csv"):
         (saida / f).unlink(missing_ok=True)
     env = {k: v for k, v in os.environ.items() if not _ENV_BLOQUEADO.search(k)}
-    env.update(REPO_DIR=str(repo_dir.resolve()), STUDENT=student,
-               PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
-    r = _run([sys.executable, str(Path(grade_py).resolve())], cwd=saida, env=env, timeout=timeout)
+    env.pop("TASK", None)  # so a selecao explicita (--tarefa) chega ao grade.py
+    env.update(REPO_DIR=str(repo_dir.resolve()), STUDENT=student, REPO_URL=repo_url,
+               TAREFA=",".join(tarefas or []),
+               PYTHONIOENCODING="utf-8", PYTHONUTF8="1", PYTHONUNBUFFERED="1")
+    estourou = threading.Event()
+    ultimas = []
+    with open(saida / "stdout.txt", "w", encoding="utf-8") as out_f:
+        try:
+            p = subprocess.Popen([sys.executable, str(Path(grade_py).resolve())], cwd=saida, env=env,
+                                 stdout=out_f, stderr=subprocess.PIPE, text=True,
+                                 encoding="utf-8", errors="replace")
+        except OSError as e:
+            return None, None, f"nao consegui rodar o grade.py: {e}"
+
+        def _matar():
+            estourou.set()
+            p.kill()
+
+        timer = threading.Timer(timeout, _matar)
+        timer.start()
+        try:
+            for linha in p.stderr:
+                linha = linha.rstrip("\n")
+                ultimas = (ultimas + [linha])[-20:]
+                if mostrar:
+                    print(f"  {linha}", file=sys.stderr, flush=True)
+            p.wait()
+        finally:
+            timer.cancel()
     md_p, csv_p = saida / "GRADE.md", saida / "nota.csv"
-    if r.returncode != 0 or not md_p.exists() or not csv_p.exists():
-        erro = (r.stderr or r.stdout or "").strip().splitlines()[-1:] or ["sem saida"]
-        return None, None, f"grade.py falhou (exit {r.returncode}): {erro[0]}"
+    if estourou.is_set():
+        return None, None, f"grade.py excedeu o tempo limite ({timeout}s)"
+    if p.returncode != 0 or not md_p.exists() or not csv_p.exists():
+        erro = [l for l in ultimas if l.strip()][-1:] or ["sem saida"]
+        return None, None, f"grade.py falhou (exit {p.returncode}): {erro[0]}"
     linha = next(csv.reader([csv_p.read_text(encoding="utf-8").strip()]))
     nota = {"nota": float(linha[1]), "total": float(linha[2]), "total_max": float(linha[3])}
     return md_p.read_text(encoding="utf-8"), nota, None
@@ -793,7 +970,10 @@ def escapar_mdx(texto):
     Necessario porque mensagens de commit dos alunos aparecem nos boletins."""
     partes = re.split(r"(`[^`\n]*`)", texto)
     for i in range(0, len(partes), 2):
-        partes[i] = partes[i].replace("{", "\\{").replace("}", "\\}").replace("<", "&lt;")
+        # <br /> das celulas de "Itens de verificacao" e mantido; o resto vira texto
+        partes[i] = "<br />".join(
+            p.replace("{", "\\{").replace("}", "\\}").replace("<", "&lt;")
+            for p in re.split(r"<br\s*/?>", partes[i]))
     return "".join(partes)
 
 
@@ -816,16 +996,22 @@ def gerar_mdx_geral(caminho, lab, dono, resumo_md, resultados, work):
     ]
     for x in resultados:
         nome = x["repo"]
-        grade = work / "boletins" / nome / "GRADE.md"
+        grade = work / "boletins" / x.get("pasta", nome) / "GRADE.md"
         if x["nota"] != "" and grade.exists():
             linhas = escapar_mdx(grade.read_text(encoding="utf-8")).rstrip().splitlines()
             # rebaixa um nivel todos os titulos: '# Boletim' -> '## Boletim'
             linhas = [("#" + l) if re.match(r"#{1,5}\s", l) else l for l in linhas]
+            i = next((k for k, l in enumerate(linhas) if l.startswith("Repositorio: [")), None)
+            if i is None:   # motor antigo, sem REPO_URL
+                linhas[1:1] = ["", f"Repositorio: [{nome}]({x['repo_url']}) · [commits]({x['repo_url']}/commits)"]
+                i = 2
             if x["link"]:
-                linhas.insert(1, f"\n[ver no repositorio]({x['link']})")
+                linhas[i] += f" · [boletim publicado]({x['link']})"
             out += linhas + [""]
         else:
-            out += [f"## Boletim — {nome}", "", f":::danger\n{escapar_mdx(x['status'])}\n:::", ""]
+            out += [f"## Boletim — {nome}", "",
+                    f"Repositorio: [{nome}]({x['repo_url']}) · [commits]({x['repo_url']}/commits)", "",
+                    f":::danger\n{escapar_mdx(x['status'])}\n:::", ""]
     Path(caminho).parent.mkdir(parents=True, exist_ok=True)
     Path(caminho).write_text("\n".join(out), encoding="utf-8")
 
@@ -856,6 +1042,14 @@ def corrigir_lote(args, tasks):
             print("ERRO: grade.py divergente do MDX; corrija ou use --forcar.", file=sys.stderr)
             return 1
 
+    if motor_antigo(grade_py):
+        if args.tarefa:
+            print(f"ERRO: {grade_py} usa um motor antigo, sem suporte a --tarefa.\n"
+                  "      Rode com --atualizar-motor (os checks sao mantidos).", file=sys.stderr)
+            return 2
+        print(f"AVISO: {grade_py} usa um motor antigo. "
+              "Rode com --atualizar-motor para trocar o motor (os checks sao mantidos).", file=sys.stderr)
+
     # rubrica com TODO: corrige para teste, mas nao publica notas para os alunos
     if MARCA_TODO in grade_py.read_text(encoding="utf-8"):
         if args.publicar != "nenhum" and not args.forcar:
@@ -873,57 +1067,84 @@ def corrigir_lote(args, tasks):
         print("AVISO: sem GITHUB_TOKEN/GH_TOKEN nem `gh auth`; so repos publicos serao vistos "
               "e nada podera ser publicado.", file=sys.stderr)
     gh = GitHub(token)
-    try:
-        somente = nomes_dos_grupos(lab, args.grupos)
-        repos, arquivados = filtrar_repos(listar_repos(gh, args.corrigir), lab, args.padrao_repo, somente)
-    except GitHubErro as e:
-        print(f"ERRO ao listar repos de {args.corrigir}: {e}", file=sys.stderr)
-        return 2
-    if arquivados:
-        print(f"ignorados (arquivados): {', '.join(arquivados)}", file=sys.stderr)
-    if somente:
-        faltando = sorted(set(somente) - {r["name"].lower() for r in repos} - {a.lower() for a in arquivados})
-        if faltando:
-            print(f"AVISO: nao encontrados em {args.corrigir}: {', '.join(faltando)}", file=sys.stderr)
+    repos = []
+    # 2a) repos do padrao <lab>-grupo-X: so quando nao ha --repo-url (ou quando --grupos tambem foi dado)
+    if args.corrigir and (args.grupos or not args.repo_url):
+        try:
+            somente = nomes_dos_grupos(lab, args.grupos)
+            repos, arquivados = filtrar_repos(listar_repos(gh, args.corrigir), lab, args.padrao_repo, somente)
+        except GitHubErro as e:
+            print(f"ERRO ao listar repos de {args.corrigir}: {e}", file=sys.stderr)
+            return 2
+        for r in repos:
+            r["_dono"] = args.corrigir
+        if arquivados:
+            print(f"ignorados (arquivados): {', '.join(arquivados)}", file=sys.stderr)
+        if somente:
+            faltando = sorted(set(somente) - {r["name"].lower() for r in repos} - {a.lower() for a in arquivados})
+            if faltando:
+                print(f"AVISO: nao encontrados em {args.corrigir}: {', '.join(faltando)}", file=sys.stderr)
+    # 2b) repos explicitos (--repo-url), fora do padrao de nome e de qualquer dono
+    vistos = {(r["_dono"].lower(), r["name"].lower()) for r in repos}
+    for dono, nome in args.repo_url or []:
+        if (dono.lower(), nome.lower()) not in vistos:
+            vistos.add((dono.lower(), nome.lower()))
+            repos.append({"name": nome, "_dono": dono})
     if not repos:
         print(f"Nenhum repo de {args.corrigir} casa com '{args.padrao_repo.replace('{lab}', lab)}'.", file=sys.stderr)
         return 1
-    print(f"\n{len(repos)} repo(s) de {lab} para corrigir (publicar: {args.publicar})", file=sys.stderr)
+    # mesmo nome em donos diferentes: prefixa o dono nas pastas locais para nao misturar os clones
+    contagem = {}
+    for r in repos:
+        contagem[r["name"].lower()] = contagem.get(r["name"].lower(), 0) + 1
+    for r in repos:
+        r["_pasta"] = f"{r['_dono']}__{r['name']}" if contagem[r["name"].lower()] > 1 else r["name"]
+    so_txt = f", so {', '.join(args.tarefa)}" if args.tarefa else ""
+    print(f"\n{len(repos)} repo(s) de {lab} para corrigir (publicar: {args.publicar}{so_txt})", file=sys.stderr)
 
-    work = Path(args.workdir or Path("_autograde") / lab)
+    # correcao parcial vai para uma pasta propria, para nao sobrescrever o consolidado completo
+    work_padrao = Path("_autograde") / (f"{lab}-{'-'.join(args.tarefa)}" if args.tarefa else lab)
+    work = Path(args.workdir or work_padrao)
     env_git = _git_env(token)
     resultados = []
 
     # 3) corrige um por um
     for r in repos:
-        nome = r["name"]
-        res = {"repo": nome, "nota": "", "total": "", "total_max": "", "status": "", "link": ""}
+        nome, dono, pasta = r["name"], r["_dono"], r["_pasta"]
+        repo_url = f"{_server_url()}/{dono}/{nome}"
+        res = {"repo": nome, "nota": "", "total": "", "total_max": "", "status": "", "link": "",
+               "repo_url": repo_url, "head": "", "pasta": pasta}
         resultados.append(res)
-        print(f"\n▸ {nome}", file=sys.stderr)
+        print(f"\n▸ {nome}" + (f"  ({dono})" if dono != args.corrigir else ""), file=sys.stderr)
 
-        clone = work / "repos" / nome
-        c = clonar(args.corrigir, nome, clone, env_git)
+        clone = work / "repos" / pasta
+        print("  clonando...", end=" ", file=sys.stderr, flush=True)
+        c = clonar(dono, nome, clone, env_git)
+        print("ok" if c.returncode == 0 else "falhou", file=sys.stderr, flush=True)
         if c.returncode != 0:
             res["status"] = f"erro no clone: {c.stderr.strip()[:200]}"
             print(f"  ✗ {res['status']}", file=sys.stderr)
             continue
         head = _run(["git", "-C", str(clone), "rev-parse", "HEAD"]).stdout.strip() or "0000000"
+        res["head"] = head
 
-        md, nota, erro = rodar_grade(grade_py, clone, f"{args.corrigir}/{nome}", work / "boletins" / nome, args.timeout)
+        md, nota, erro = rodar_grade(grade_py, clone, f"{dono}/{nome}", work / "boletins" / pasta,
+                                     args.timeout, mostrar=not args.quieto, repo_url=repo_url,
+                                     tarefas=args.tarefa)
         if erro:
             res["status"] = erro
             print(f"  ✗ {erro}", file=sys.stderr)
             continue
         res.update(nota)
-        print(f"  nota {nota['nota']} / 10  ({nota['total']} de {nota['total_max']} pts)", file=sys.stderr)
+        print(f"  = nota {nota['nota']} / 10  ({nota['total']} de {nota['total_max']} pts)", file=sys.stderr)
 
         try:
             if args.publicar == "issue":
-                res["link"] = publicar_issue(gh, args.corrigir, nome, lab, md, nota, head)
+                res["link"] = publicar_issue(gh, dono, nome, lab, md, nota, head)
                 res["status"] = "publicado (issue)"
             elif args.publicar == "commit":
                 res["status"] = publicar_commit(clone, args.arquivo_boletim, md, lab, env_git)
-                res["link"] = f"{_server_url()}/{args.corrigir}/{nome}/blob/HEAD/{args.arquivo_boletim}"
+                res["link"] = f"{repo_url}/blob/HEAD/{args.arquivo_boletim}"
             else:
                 res["status"] = "corrigido (nao publicado)"
             print(f"  ✓ {res['status']} {res['link']}".rstrip(), file=sys.stderr)
@@ -935,23 +1156,27 @@ def corrigir_lote(args, tasks):
     for x in resultados:
         x["status"] = re.sub(r"\s+", " ", x["status"]).replace("|", "/").strip()
     work.mkdir(parents=True, exist_ok=True)
-    campos = ["repo", "nota", "total", "total_max", "status", "link"]
+    campos = ["repo", "nota", "total", "total_max", "status", "link", "repo_url", "head"]
     with open(work / "notas.csv", "w", encoding="utf-8", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=campos)
+        w = csv.DictWriter(f, fieldnames=campos, extrasaction="ignore")
         w.writeheader()
         w.writerows(resultados)
 
-    linhas = [f"# Autograde — {lab} ({args.corrigir})", "",
-              "| Repo | Nota | Pontos | Situacao |", "|---|---|---|---|"]
+    donos = args.corrigir or ", ".join(sorted({r["_dono"] for r in repos}))
+    linhas = [f"# Autograde — {lab} ({donos})" + (f" — somente {', '.join(args.tarefa)}" if args.tarefa else ""), "",
+              "| Repo | HEAD | Nota | Pontos | Situação |", "| :--- | :--- | :--- | :--- | :--- |"]
     for x in resultados:
-        repo_md = f"[{x['repo']}]({x['link']})" if x["link"] else x["repo"]
+        repo_md = f"[{x['repo']}]({x['repo_url']})"
+        head_md = (f"[`{x['head'][:7]}`]({x['repo_url']}/commit/{x['head']}) · [commits]({x['repo_url']}/commits)"
+                   if x["head"] else "—")
         pts = f"{x['total']} / {x['total_max']}" if x["total_max"] != "" else "—"
         nota_txt = x["nota"] if x["nota"] != "" else "—"
-        linhas.append(f"| {repo_md} | {nota_txt} | {pts} | {x['status']} |")
+        situacao = x["status"] + (f" · [boletim]({x['link']})" if x["link"] else "")
+        linhas.append(f"| {repo_md} | {head_md} | {nota_txt} | {pts} | {situacao} |")
     resumo = "\n".join(linhas) + "\n"
     (work / "RESUMO.md").write_text(resumo, encoding="utf-8")
     mdx_geral = Path(args.mdx_geral or work / f"{lab}-notas.mdx")
-    gerar_mdx_geral(mdx_geral, lab, args.corrigir, resumo, resultados, work)
+    gerar_mdx_geral(mdx_geral, lab, donos, resumo, resultados, work)
     print(f"rascunho MDX: {mdx_geral}", file=sys.stderr)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
@@ -984,6 +1209,9 @@ def main(argv=None):
                     help="compara um grade.py com o MDX e reporta divergencias (nao gera nada); "
                          "sem valor usa <autograde-dir>/<lab>-grade.py")
     ap.add_argument("--strict", action="store_true", help="em --check, faz avisos tambem falharem (exit != 0)")
+    ap.add_argument("--atualizar-motor", action="store_true",
+                    help="troca o motor do grade.py do lab pelo atual, mantendo TAREFAS e os checks "
+                         "(backup em .bak); combinavel com --corrigir/--check")
 
     lote = ap.add_argument_group("correcao em lote (--corrigir)")
     lote.add_argument("--corrigir", metavar="DONO",
@@ -994,18 +1222,52 @@ def main(argv=None):
                       help=r"regex do nome do repo; {lab} e substituido (default: '{lab}-grupo-[a-z0-9]+')")
     lote.add_argument("--grupos", "--repos", dest="grupos", nargs="+", metavar="GRUPO",
                       help="corrige so estes grupos: letras (a b) ou nomes completos (lab03-grupo-a)")
-    lote.add_argument("--publicar", choices=["issue", "commit", "nenhum"], default="issue",
-                      help="onde postar o boletim no repo do grupo (default: issue)")
+    lote.add_argument("--repo-url", "--url", dest="repo_url", nargs="+", metavar="REPO",
+                      help="corrige estes repos, mesmo fora do padrao <lab>-grupo-X e de outro dono: "
+                           "URL (https://github.com/DONO/NOME), DONO/NOME, ou NOME com --corrigir DONO. "
+                           "Dispensa --corrigir; use --lab para escolher a rubrica")
+    lote.add_argument("--tarefa", "--tarefas", "--task", dest="tarefa", nargs="+", metavar="TOKEN",
+                      help="corrige so estas tarefas: --tarefa T1 ou --tarefa T1 T3 (aceita T1,T3 e task=T1); "
+                           "por padrao nao publica")
+    lote.add_argument("--publicar", choices=["issue", "commit", "nenhum"], default=None,
+                      help="onde postar o boletim no repo do grupo (default: issue; com --tarefa: nenhum)")
     lote.add_argument("--arquivo-boletim", default="GRADE.md",
                       help="caminho do boletim no repo, com --publicar commit (default: GRADE.md)")
     lote.add_argument("--workdir", help="pasta dos clones e resultados (default: _autograde/<lab>)")
     lote.add_argument("--mdx-geral", metavar="ARQ",
                       help="MDX de rascunho (Docusaurus) juntando RESUMO + boletins (default: <workdir>/<lab>-notas.mdx)")
     lote.add_argument("--timeout", type=int, default=900, help="tempo maximo do grade.py por repo, em s (default: 900)")
+    lote.add_argument("--quieto", action="store_true",
+                      help="nao mostra o progresso de cada tarefa/check, so a nota de cada grupo")
     lote.add_argument("--forcar", action="store_true", help="corrige mesmo se o grade.py divergir do MDX")
     args = ap.parse_args(argv)
-    if args.check is not None and args.corrigir:
-        ap.error("use --check ou --corrigir, nao os dois")
+    if args.check is not None and (args.corrigir or args.repo_url):
+        ap.error("use --check ou --corrigir/--repo-url, nao os dois")
+    if args.repo_url:
+        try:
+            args.repo_url = [ler_repo_ref(r, args.corrigir)
+                             for r in re.split(r"[\s,;]+", " ".join(args.repo_url)) if r]
+        except ValueError as e:
+            ap.error(f"--repo-url: {e}")
+    if args.grupos and not args.corrigir:
+        ap.error("--grupos precisa de --corrigir DONO")
+    lote_ativo = bool(args.corrigir or args.repo_url)
+
+    # --tarefa T1 T3 / --tarefa T1,T3 / --task task=T1 -> ['T1', 'T3']
+    if args.tarefa:
+        if not lote_ativo:
+            ap.error("--tarefa so vale com --corrigir/--repo-url (para um grupo manual: TAREFA=T1 python grade.py)")
+        toks = []
+        for p in re.split(r"[\s,;]+", " ".join(args.tarefa)):
+            p = re.sub(r"^(?:task|tarefa)s?=", "", p, flags=re.I).strip().upper()
+            if p and p not in toks:
+                toks.append(p)
+        args.tarefa = toks or None
+    if args.publicar is None:
+        args.publicar = "nenhum" if args.tarefa else "issue"
+    elif args.tarefa and args.publicar != "nenhum" and not args.forcar:
+        ap.error("--tarefa com --publicar issue/commit sobrescreveria o boletim completo do grupo "
+                 "com uma correcao parcial; use --forcar se for isso mesmo")
 
     # lab + MDX: um define o outro
     if args.lab:
@@ -1029,7 +1291,7 @@ def main(argv=None):
 
     # grade.py por lab: autograde/lab03-grade.py
     grade_padrao = Path(args.autograde_dir) / f"{args.lab}-grade.py" if args.lab else None
-    if args.check == "" or (args.corrigir and not args.grade):
+    if args.check == "" or (lote_ativo and not args.grade):
         if grade_padrao is None:
             ap.error("nao consegui inferir o lab pelo nome do MDX; use --lab")
         if args.check == "":
@@ -1038,6 +1300,18 @@ def main(argv=None):
             args.grade = str(grade_padrao)
     if args.lab:
         print(f"{args.lab}: {src}", file=sys.stderr)
+
+    if args.atualizar_motor:
+        alvo = Path(args.grade or args.check or grade_padrao or "")
+        if not alvo.is_file():
+            ap.error(f"--atualizar-motor: grade.py nao encontrado: {alvo}")
+        try:
+            atualizar_motor(alvo)
+        except (ValueError, SyntaxError) as e:
+            ap.error(f"--atualizar-motor: {e}")
+        print(f"motor atualizado: {alvo} (original em {alvo.name}.bak)", file=sys.stderr)
+        if not lote_ativo and args.check is None:
+            return 0
 
     text = src.read_text(encoding="utf-8")
     cps = find_commitpoints(text)
@@ -1066,7 +1340,13 @@ def main(argv=None):
         return run_check(tasks, args.check, args.strict)
 
     # modo correcao em lote
-    if args.corrigir:
+    if lote_ativo:
+        if args.tarefa:
+            existentes = {t["token"].upper() for t in tasks}
+            faltando = [t for t in args.tarefa if t not in existentes]
+            if faltando:
+                ap.error(f"--tarefa: inexistente(s) no MDX: {', '.join(faltando)} "
+                         f"(disponiveis: {', '.join(tokens)})")
         return corrigir_lote(args, tasks)
 
     bloco = render_tarefas(tasks, compile_check=not args.no_compile_check)
